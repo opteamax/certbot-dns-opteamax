@@ -21,11 +21,13 @@ from urllib.request import urlopen, Request
 
 logger = logging.getLogger(__name__)
 
-OXAPI_URL = "https://www.opteamax.de/oxapi/dns/"
-# REST API used with an API token (dns_opteamax_token).
 API_URL = "https://api.opteam.ax/api/v2"
 REQUEST_TIMEOUT_S = 60
 DNS_RECORD_TTL_S = 300
+# Lifetime of the challenge records: the API removes them on its own after this
+# time, so a failed run leaves nothing behind. Keep the unit, the API reads a
+# bare number as minutes. Must be well above VALIDATION_TIMEOUT_S.
+DNS_RECORD_VALID_FOR = "1h"
 VALIDATION_TIMEOUT_S = DNS_RECORD_TTL_S * 1.5
 VALIDATION_RETRY_INT_S = 10
 DNS_UPDATE_CHECK_ENABLED = True
@@ -44,7 +46,7 @@ except ImportError:
 class Authenticator(dns_common.DNSAuthenticator):
     """DNS Authenticator for Opteamax DNS
 
-    This Authenticator uses the Opteamax OXAPI API to fulfill a dns-01 challenge.
+    This Authenticator uses the Opteamax REST API to fulfill a dns-01 challenge.
     """
 
     description = ('Obtain certificates using a DNS TXT record (if you are '
@@ -57,7 +59,7 @@ class Authenticator(dns_common.DNSAuthenticator):
     @classmethod
     def add_parser_arguments(cls, add):
         super().add_parser_arguments(add, default_propagation_seconds=180)
-        add('credentials', help='Opteamax OXAPI credentials INI file.')
+        add('credentials', help='Opteamax credentials INI file.')
 
     def _setup_credentials(self):
         self.credentials = self._configure_credentials(
@@ -66,25 +68,14 @@ class Authenticator(dns_common.DNSAuthenticator):
             None,
             self._validate_credentials,
         )
-        if not self._use_token():
-            logger.warning(
-                "certbot-dns-opteamax: username/password authentication against "
-                "the OXAPI is deprecated. Create an API token in the Opteamax "
-                "customer panel under \"API-Tokens\" and set "
-                "dns_opteamax_token in %s instead of username and password.",
-                self.conf('credentials'))
 
     @staticmethod
     def _validate_credentials(credentials):
-        if credentials.conf('token'):
-            return
-        if not (credentials.conf('username') and credentials.conf('password')):
+        if not credentials.conf('token'):
             raise errors.PluginError(
-                "The credentials file must set either dns_opteamax_token "
-                "(recommended) or dns_opteamax_username and dns_opteamax_password.")
-
-    def _use_token(self) -> bool:
-        return bool(self.credentials.conf('token'))
+                "The credentials file must set dns_opteamax_token. Username and "
+                "password are no longer supported: create an API token in the "
+                "Opteamax customer panel under \"API-Tokens\".")
 
     def _call_api(self, method: str, path: str, data: dict = None):
         """Call the REST API with the API token (Bearer auth)."""
@@ -112,36 +103,13 @@ class Authenticator(dns_common.DNSAuthenticator):
 
     def more_info(self):
         return ('This plugin configures a DNS TXT record to respond to a '
-                'dns-01 challenge using the Opteamax OXAPI.')
+                'dns-01 challenge using the Opteamax API.')
 
-    def _call_oxapi(self, command: str, data: dict) -> dict:
-        url = f"{OXAPI_URL}{command}"
-        logger.debug(f"_call_oxapi: calling {url} with {data}")
-        req = Request(url)
-        req.add_header('Content-Type', 'application/json')
-        try:
-            with urlopen(req, json.dumps(data).encode('utf-8'), REQUEST_TIMEOUT_S) as res:
-                response_data = res.read().decode('utf-8')
-                logger.debug(f"_call_oxapi: response -> {response_data}\n")
-                json_res = json.loads(response_data)
-        except Exception as e:
-            raise errors.PluginError(f"Error communicating with OXAPI: {e}")
-
-        if isinstance(json_res, dict) and json_res.get('errno') is not None and int(json_res['errno']) != 0:
-            raise errors.PluginError(f"OXAPI returned error: {json_res}")
-        return json_res
-
-    def _build_ox_auth(self):
-        return {'user': self.credentials.conf("username"), 'passwd': self.credentials.conf("password")}
-
-    def _get_ox_domid(self, domain: str) -> (int, str, str):
-        logger.debug("_get_ox_domid: domain %s", domain)
-        if self._use_token():
-            res = [{'domain': row['domain'].rstrip('.'), 'domain_id': row['domain_id']}
-                   for row in self._call_api('GET', '/dns/domains/')]
-        else:
-            params = { 'auth': self._build_ox_auth(), 'with_ptr': False }
-            res = self._call_oxapi('get_zones', params)
+    def _get_domid(self, domain: str) -> (int, str):
+        """Return id and name of the zone that holds the given record name."""
+        logger.debug("_get_domid: domain %s", domain)
+        res = [{'domain': row['domain'].rstrip('.'), 'domain_id': row['domain_id']}
+               for row in self._call_api('GET', '/dns/domains/')]
         domid = 0
         longestMatch = ""
         for row in res:
@@ -155,58 +123,31 @@ class Authenticator(dns_common.DNSAuthenticator):
                     domid = row['domain_id']
         if (domid == 0):
             raise errors.PluginError(
-                f"Could not find OXAPI domid for certificate domain: {domain}")
-        localPart = domain[0:len(domain) - len(longestMatch) - 1]
-        logger.debug("_get_ox_domid: found id %d for localPart '%s' longestMatch '%s'", domid, localPart, longestMatch)
-        return (domid, longestMatch, localPart)
+                f"Could not find Opteamax domain id for certificate domain: {domain}")
+        logger.debug("_get_domid: found id %d longestMatch '%s'", domid, longestMatch)
+        return (domid, longestMatch)
 
-    def _rm_ox_record(self, dataid) -> None:
-        logger.debug("_rm_ox_record: dataid %d", dataid)
-        params = { 'auth': self._build_ox_auth(), 'record': dataid }
-        self._call_oxapi('delete_record', params)
-
-    def _rm_ox_txt_rr(self, domid, localPart) -> None:
-        logger.debug("_rm_ox_txt_rr: domid %d localPart %s", domid, localPart)
-        params = { 'auth': self._build_ox_auth(), 'domain_id': domid }
-        res = self._call_oxapi('get_entries', params)
-        for row in res['data']:
-            if (row['subdomain'] == localPart):
-                logger.debug('_rm_ox_txt_rr: need to delete orphan RR %d subdomain %s target %s', row['dataid'], row['subdomain'], row['target'])
-                self._rm_ox_record(row['dataid'])
-
-    def _add_api_txt_rr(self, domid, fqdn, text) -> None:
-        logger.debug("_add_api_txt_rr: domid %d fqdn %s text %s", domid, fqdn, text)
-        data = {'type': 'TXT', 'name': f"{fqdn}.", 'content': text, 'ttl': DNS_RECORD_TTL_S}
+    def _add_txt_rr(self, domid, fqdn, text) -> None:
+        logger.debug("_add_txt_rr: domid %d fqdn %s text %s", domid, fqdn, text)
+        data = {
+            'type': 'TXT',
+            'name': f"{fqdn}.",
+            'content': text,
+            'ttl': DNS_RECORD_TTL_S,
+            'valid_for': DNS_RECORD_VALID_FOR,
+        }
         self._call_api('POST', f"/dns/domains/{domid}/records/", data)
 
-    def _rm_api_txt_rr(self, domid, fqdn, text) -> None:
+    def _rm_txt_rr(self, domid, fqdn, text) -> None:
         """Remove only this challenge's TXT record: a wildcard certificate puts
         two values on the same name. The API returns TXT content in wire format
         (quoted), hence the substring match."""
-        logger.debug("_rm_api_txt_rr: domid %d fqdn %s text %s", domid, fqdn, text)
+        logger.debug("_rm_txt_rr: domid %d fqdn %s text %s", domid, fqdn, text)
         for row in self._call_api('GET', f"/dns/domains/{domid}/records/"):
             if (row['type'] == 'TXT' and row['name'].rstrip('.') == fqdn
                     and text in row['content']):
                 record = quote(str(row['data_id']), safe='')
                 self._call_api('DELETE', f"/dns/domains/{domid}/records/{record}/")
-
-    def _add_txt_rr(self, domid, fqdn, text) -> None:
-        if self._use_token():
-            self._add_api_txt_rr(domid, fqdn, text)
-        else:
-            self._add_ox_txt_rr(domid, fqdn, text)
-
-    def _add_ox_txt_rr(self, domid, fqdn, text) -> None:
-        logger.debug("_add_ox_txt_rr: domid %d fqdn %s text %s", domid, fqdn, text)
-        data = {
-            'type' : 'TXT',
-            'fqdn' : fqdn,
-            'text' : text,
-            'ttl' : DNS_RECORD_TTL_S,
-            'id' : 0,
-        }
-        params = { 'auth': self._build_ox_auth(), 'domainid': domid, 'data' : json.dumps(data) }
-        self._call_oxapi('save_record', params)
 
     def perform(self, achalls: List[achallenges.AnnotatedChallenge]
                 ) -> List[challenges.ChallengeResponse]: # pylint: disable=missing-function-docstring
@@ -224,7 +165,7 @@ class Authenticator(dns_common.DNSAuthenticator):
             validation = achall.validation(achall.account_key)
 
             logger.debug("_perform: domain %s validation_domain_name %s validation %s", domain, validation_domain_name, validation)
-            (domid, longestMatch, localPart) = self._get_ox_domid(validation_domain_name)
+            (domid, longestMatch) = self._get_domid(validation_domain_name)
             self._add_txt_rr(domid, validation_domain_name, validation)
 
             validations.append((longestMatch, validation_domain_name, validation))
@@ -254,16 +195,13 @@ class Authenticator(dns_common.DNSAuthenticator):
 
     def _perform(self, domain, validation_domain_name, validation):
         logger.debug("_perform: domain %s validation_domain_name %s validation %s", domain, validation_domain_name, validation)
-        (domid, longestMatch, localPart) = self._get_ox_domid(validation_domain_name)
+        (domid, longestMatch) = self._get_domid(validation_domain_name)
         self._add_txt_rr(domid, validation_domain_name, validation)
 
     def _cleanup(self, domain, validation_domain_name, validation):
         logger.debug("_cleanup: domain %s validation_domain_name %s validation %s", domain, validation_domain_name, validation)
-        (domid, longestMatch, localPart) = self._get_ox_domid(validation_domain_name)
-        if self._use_token():
-            self._rm_api_txt_rr(domid, validation_domain_name, validation)
-        else:
-            self._rm_ox_txt_rr(domid, localPart)
+        (domid, longestMatch) = self._get_domid(validation_domain_name)
+        self._rm_txt_rr(domid, validation_domain_name, validation)
 
     def get_authoritative_nameservers(self, domain):
         try:

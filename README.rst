@@ -4,7 +4,10 @@ certbot-dns-opteamax
 Opteamax DNS Authenticator plugin for Certbot
 
 This plugin automates the process of completing a ``dns-01`` challenge by
-creating, and subsequently removing, TXT records using the Opteamax OXAPI.
+creating, and subsequently removing, TXT records using the Opteamax API.
+
+The TXT records are created with a lifetime of one hour. If a run fails before
+it can clean up, the API removes them from the zone automatically.
 
 
 Installation
@@ -32,9 +35,9 @@ certbot's command line:
 Credentials
 -----------
 
-Authenticate with an API token (recommended). Create one in the Opteamax
+Authenticate with an API token. Create one in the Opteamax
 customer panel under *API-Tokens* and allow it the *DNS* area; tokens start with
-``oxt_``. An example ``oxapi_credentials.ini`` file:
+``oxt_``. An example ``opteamax_credentials.ini`` file:
 
 .. code-block:: ini
 
@@ -43,17 +46,11 @@ customer panel under *API-Tokens* and allow it the *DNS* area; tokens start with
 Optional: ``dns_opteamax_api_url`` overrides the API endpoint
 (default ``https://api.opteam.ax/api/v2``).
 
-Username and password are still accepted but deprecated; the plugin prints a
-warning when they are used:
+Username and password (``dns_opteamax_username``, ``dns_opteamax_password``) are
+no longer supported, because the legacy OXAPI is being shut down. Replace them
+with an API token.
 
-.. code-block:: ini
-
-   dns_opteamax_username = your_oxapi_username
-   dns_opteamax_password = your_oxapi_password
-
-If both are present, the token is used.
-
-Keep the file private, e.g. ``chmod 600 oxapi_credentials.ini``.
+Keep the file private, e.g. ``chmod 600 opteamax_credentials.ini``.
 
 
 Examples
@@ -65,5 +62,5 @@ To acquire a single certificate for ``example.com``:
 
    certbot certonly \
      --authenticator dns-opteamax \
-     --dns-opteamax-credentials /etc/letsencrypt/.secrets/oxapi_credentials.ini \
+     --dns-opteamax-credentials /etc/letsencrypt/.secrets/opteamax_credentials.ini \
      -d 'example.com'
