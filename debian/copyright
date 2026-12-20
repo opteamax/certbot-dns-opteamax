@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: certbot-dns-opteamax
+Upstream-Contact: Peter Lieven <pl@opteamax.de>
+Source: https://github.com/plieven/certbot-dns-opteamax
+
+Files: *
+Copyright: 2023-2026 Peter Lieven <pl@opteamax.de>
+           2023-2026 Jens Ott <jo@opteamax.de>
+License: GPL-3
+ This program is distributed under the terms of the GNU General Public
+ License, version 3.
+ .
+ On Debian systems, the full text of the GNU General Public License version 3
+ can be found in the file /usr/share/common-licenses/GPL-3.
